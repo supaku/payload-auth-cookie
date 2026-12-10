@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.0.16] - 2026-12-09
+
+### Fixed
+
+- **No more error logs for users who simply belong to another collection.** When several auth collections share one SSO cookie (for example `adminUsers` with sign-up closed and `appUsers`), every request from an ordinary app user made the admin strategy log `Strategy error for adminUsers: Error: Sign-up is not allowed` since 0.0.15. A valid session with no user in a collection that is closed to sign-up is now a quiet non-match, as it was in 0.0.14: the strategy returns no user and the next strategy can claim the identity. This applies to both email-based and linked-account collections.
+- Nothing about who may sign in has changed. Closed sign-up still never creates or binds a user, the login endpoint still redirects with `error=signup_disabled`, and `onError` still runs there. Every other strategy rejection or failure (database errors, revoked or unverified identities, missing subject) is logged exactly as before.
+
+### Changed
+
+- The email lookup for email-based collections no longer runs a separate pagination count query, saving one database statement per collection on every authenticated request.
+
 ## [0.0.15] - 2026-11-13
 
 - Add opt-in App/Admin account collections and stable centralized SSO identity binding.

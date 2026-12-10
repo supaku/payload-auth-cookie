@@ -1,6 +1,6 @@
 import type { Payload } from 'payload'
 import type { AuthPluginConfig, SSOProviderConfig } from '../types.js'
-import { resolveSSOUser } from './identity-resolver.js'
+import { resolveSSOUser, SSOSignUpNotAllowedError } from './identity-resolver.js'
 import { parseCookies, validateSSOSession } from './sso-session.js'
 
 const guardedJWTStrategies = new WeakMap<object, WeakMap<Payload, Set<string>>>()
@@ -86,6 +86,12 @@ export function createCookieAuthStrategy(
           },
         }
       } catch (error) {
+        // A valid session whose identity has no user here, in a collection closed to sign-up, is
+        // not a failure: it belongs to another collection (or to none). Decline without logging so
+        // the next strategy can claim it. Every other rejection or failure is still reported.
+        if (error instanceof SSOSignUpNotAllowedError) {
+          return { user: null }
+        }
         console.error(`[payload-auth-cookie] Strategy error for ${collectionSlug}:`, error)
         return { user: null }
       }

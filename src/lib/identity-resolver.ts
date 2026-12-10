@@ -16,6 +16,18 @@ type ResolverConfig = Pick<
 /** Expected authentication rejection, distinct from infrastructure failures. */
 export class SSOAuthenticationError extends Error {}
 
+/**
+ * The validated identity has no user in this collection and the collection does not accept
+ * sign-ups. This is the normal outcome for every other collection's users when several auth
+ * collections share one SSO cookie, so the cookie strategy treats it as a silent non-match.
+ * The login endpoint matches on the message text to report `signup_disabled`; keep it unchanged.
+ */
+export class SSOSignUpNotAllowedError extends SSOAuthenticationError {
+  constructor() {
+    super('Sign-up is not allowed')
+  }
+}
+
 /** Shared by the cookie strategy and login endpoint. The caller must validate the SSO session first. */
 export async function resolveSSOUser({
   payload,
@@ -108,7 +120,7 @@ export async function resolveSSOUser({
           provenance = 'verified-email-bootstrap'
         } else {
           if (!config.allowSignUp) {
-            throw new Error('Sign-up is not allowed')
+            throw new SSOSignUpNotAllowedError()
           }
           user = (await payload.create({
             collection: config.usersCollectionSlug as never,
@@ -600,6 +612,8 @@ async function resolveLegacyUser({
     collection: config.usersCollectionSlug as never,
     where: { email: { equals: email } },
     limit: 1,
+    // Runs on every authenticated request: skip the separate count query.
+    pagination: false,
     overrideAccess: true,
   })
   const user = users.docs[0] as User | undefined
@@ -610,7 +624,7 @@ async function resolveLegacyUser({
     throw new SSOAuthenticationError('User not found')
   }
   if (!config.allowSignUp) {
-    throw new Error('Sign-up is not allowed')
+    throw new SSOSignUpNotAllowedError()
   }
   return (await payload.create({
     collection: config.usersCollectionSlug as never,

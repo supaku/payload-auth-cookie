@@ -31,6 +31,7 @@ describe('handleSSOLogin', () => {
       collection: 'users',
       where: { email: { equals: 'test@example.com' } },
       limit: 1,
+      pagination: false,
       overrideAccess: true,
     })
   })
