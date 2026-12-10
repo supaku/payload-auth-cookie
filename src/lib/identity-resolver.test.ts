@@ -4,6 +4,7 @@ import type { Payload } from 'payload'
 import type { AuthPluginConfig } from '../types.js'
 import {
   resolveSSOUser,
+  SSOAuthenticationError,
   findUserByIdentity,
   findUserForAuthenticatedIdentity,
   linkAccountIdentity,
@@ -858,5 +859,224 @@ describe('stable linked identities', () => {
       expect(() => hook({ req: { payload: f.payload }, context } as never)).toThrow('server-side')
     }
     expect(() => accounts.hooks!.beforeDelete![0]({} as never)).toThrow('tombstones')
+  })
+})
+
+describe('closed sign-up is an expected non-match, not a strategy error', () => {
+  const legacy = { ...config, identity: undefined, accountsCollectionSlug: undefined }
+  const stranger = { ...session, email: 'customer@example.test', userId: 'customer-subject' }
+
+  async function headersFor(claims: Record<string, unknown>) {
+    const token = await new SignJWT(claims)
+      .setProtectedHeader({ alg: 'HS256' })
+      .sign(new TextEncoder().encode('test-secret'))
+    return new Headers({ cookie: `sso=${token}`, host: 'app.example' })
+  }
+
+  it('two collections on one cookie: the closed admin strategy declines an app user quietly and never provisions', async () => {
+    const customer = { id: 'app-1', email: stranger.email }
+    const f = fixture({ 'admin-users': [{ id: 'admin-1', email: seed.email }], 'app-users': [customer] })
+    const headers = await headersFor(stranger)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const admin = createCookieAuthStrategy('admin-users', config.sso, false)
+      const app = createCookieAuthStrategy('app-users', config.sso, true)
+      expect(await admin.authenticate({ payload: f.payload, headers })).toEqual({ user: null })
+      expect(log).not.toHaveBeenCalled()
+      expect(f.mock.create).not.toHaveBeenCalled()
+      expect(f.mock.update).not.toHaveBeenCalled()
+      expect(f.state()['admin-users']).toEqual([{ id: 'admin-1', email: seed.email }])
+      expect((await app.authenticate({ payload: f.payload, headers })).user).toMatchObject({
+        id: customer.id,
+        collection: 'app-users',
+        _strategy: 'sso-cookie-app-users',
+      })
+      // A real admin is still resolved by the admin strategy, from the admin collection only.
+      expect(
+        (await admin.authenticate({ payload: f.payload, headers: await headersFor(session) })).user,
+      ).toMatchObject({ id: 'admin-1', collection: 'admin-users' })
+      expect(log).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('an identity known to no collection resolves to no user and creates nothing when sign-up is closed (undefined or false)', async () => {
+    for (const allowSignUp of [undefined, false]) {
+      const f = fixture({ 'admin-users': [], 'app-users': [] })
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const admin = createCookieAuthStrategy('admin-users', config.sso, allowSignUp)
+        expect(
+          await admin.authenticate({ payload: f.payload, headers: await headersFor(stranger) }),
+        ).toEqual({ user: null })
+        expect(log).not.toHaveBeenCalled()
+        expect(f.mock.create).not.toHaveBeenCalled()
+        expect(f.state()['admin-users']).toHaveLength(0)
+      } finally {
+        log.mockRestore()
+      }
+    }
+  })
+
+  it('linked realm: the closed strategy declines quietly, rolls back, and binds nothing', async () => {
+    const f = fixture({ 'app-users': [], 'app-accounts': [] })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const strategy = createCookieAuthStrategy('app-users', config.sso, false, config)
+      expect(
+        await strategy.authenticate({ payload: f.payload, headers: await headersFor(stranger) }),
+      ).toEqual({ user: null })
+      expect(log).not.toHaveBeenCalled()
+      expect(f.mock.create).not.toHaveBeenCalled()
+      expect(f.mock.db.rollbackTransaction).toHaveBeenCalledTimes(1)
+      expect(f.mock.db.commitTransaction).not.toHaveBeenCalled()
+      expect(f.state()).toEqual({ 'app-users': [], 'app-accounts': [] })
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('both resolvers reject closed sign-up as an authentication rejection with the unchanged message', async () => {
+    for (const resolverConfig of [legacy, config]) {
+      const f = fixture({ 'app-users': [], 'app-accounts': [] })
+      const rejection = await resolveSSOUser({
+        payload: f.payload,
+        config: resolverConfig,
+        session: stranger,
+      }).catch((error: unknown) => error)
+      expect(rejection).toBeInstanceOf(SSOAuthenticationError)
+      expect((rejection as Error).message).toBe('Sign-up is not allowed')
+      expect(f.mock.create).not.toHaveBeenCalled()
+    }
+  })
+
+  it('the login endpoint still reports signup_disabled and calls onError', async () => {
+    for (const base of [legacy, config]) {
+      const f = fixture({ 'app-users': [], 'app-accounts': [] })
+      const onError = vi.fn()
+      const endpoint = createAuthEndpoints({ ...base, onError }).find(
+        (entry) => entry.path === '/app/auth/login',
+      )!
+      const response = await endpoint.handler({
+        payload: f.payload,
+        headers: await headersFor(stranger),
+      } as never)
+      expect(response.status).toBe(302)
+      const location = new URL(response.headers.get('location')!)
+      expect(location.pathname).toBe('/auth/error')
+      expect(location.searchParams.get('error')).toBe('signup_disabled')
+      expect(location.searchParams.get('message')).toBe('Sign-up is not allowed')
+      expect(onError).toHaveBeenCalled()
+      expect(f.mock.create).not.toHaveBeenCalled()
+    }
+  })
+
+  it('still logs genuine strategy failures and every other rejection, and never authenticates them', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const expectLogged = async (
+        strategy: ReturnType<typeof createCookieAuthStrategy>,
+        payload: Payload,
+        claims: Record<string, unknown>,
+        message: string,
+      ) => {
+        log.mockClear()
+        expect(
+          await strategy.authenticate({ payload, headers: await headersFor(claims) }),
+        ).toEqual({ user: null })
+        expect(log).toHaveBeenCalledTimes(1)
+        expect(log.mock.calls[0][0]).toContain('[payload-auth-cookie] Strategy error for')
+        expect((log.mock.calls[0][1] as Error).message).toContain(message)
+      }
+
+      // Database failure (legacy and linked).
+      for (const options of [undefined, config]) {
+        const broken = fixture()
+        broken.mock.find.mockRejectedValue(new Error('database unavailable'))
+        await expectLogged(
+          createCookieAuthStrategy('app-users', config.sso, false, options),
+          broken.payload,
+          session,
+          'database unavailable',
+        )
+      }
+
+      // Linked: an existing email that may not be bootstrapped is not a quiet non-match.
+      const unverified = fixture()
+      await expectLogged(
+        createCookieAuthStrategy('app-users', config.sso, false, config),
+        unverified.payload,
+        { ...session, emailVerified: false },
+        'explicit verified',
+      )
+      expect(unverified.state()['app-accounts']).toHaveLength(0)
+
+      // Linked: a session without a stable subject.
+      await expectLogged(
+        createCookieAuthStrategy('app-users', config.sso, false, config),
+        fixture().payload,
+        { email: seed.email },
+        'stable subject',
+      )
+
+      // Linked: a revoked identity.
+      const revoked = fixture()
+      await resolveSSOUser({ payload: revoked.payload, config, session })
+      await revokeAccountIdentity({
+        payload: revoked.payload,
+        config,
+        identity: { provider: 'supaku', subject: session.userId },
+        linkedBy: 'revoke:test',
+      })
+      await expectLogged(
+        createCookieAuthStrategy('app-users', config.sso, false, config),
+        revoked.payload,
+        session,
+        'revoked',
+      )
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('bad or missing sessions stay silent non-matches without touching the database', async () => {
+    const f = fixture()
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const strategy = createCookieAuthStrategy('app-users', config.sso, false)
+      const forged = await new SignJWT(session)
+        .setProtectedHeader({ alg: 'HS256' })
+        .sign(new TextEncoder().encode('wrong-secret'))
+      const expired = await new SignJWT(session)
+        .setProtectedHeader({ alg: 'HS256' })
+        .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+        .sign(new TextEncoder().encode('test-secret'))
+      for (const headers of [
+        new Headers(),
+        new Headers({ cookie: `sso=${forged}` }),
+        new Headers({ cookie: `sso=${expired}` }),
+        new Headers({ cookie: 'sso=garbage' }),
+      ]) {
+        expect(await strategy.authenticate({ payload: f.payload, headers })).toEqual({ user: null })
+      }
+      expect(f.mock.find).not.toHaveBeenCalled()
+      expect(f.mock.create).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('the legacy email lookup skips the pagination count query', async () => {
+    const f = fixture()
+    await resolveSSOUser({ payload: f.payload, config: legacy, session: { email: seed.email } })
+    expect(f.mock.find).toHaveBeenCalledTimes(1)
+    expect(f.mock.find.mock.calls[0][0]).toMatchObject({
+      collection: 'app-users',
+      where: { email: { equals: seed.email } },
+      limit: 1,
+      pagination: false,
+      overrideAccess: true,
+    })
   })
 })
